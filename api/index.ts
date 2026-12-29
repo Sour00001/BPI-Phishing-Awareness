@@ -1,82 +1,75 @@
 import express from "express";
-import mongoose from "mongoose";
+import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import path from "path";
-import { fileURLToPath } from 'url';
+import { fileURLToPath } from "url";
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// MongoDB connection singleton
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017/users_db";
+const RAW_SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_URL = RAW_SUPABASE_URL ? new URL(RAW_SUPABASE_URL).origin : undefined;
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
-let cachedConnection: typeof mongoose | null = null;
+let supabaseClient: SupabaseClient | null = null;
 
-async function connectToDatabase() {
-  if (cachedConnection) {
-    return cachedConnection;
+function getSupabaseClient(): SupabaseClient {
+  if (supabaseClient) {
+    return supabaseClient;
   }
 
-  if (mongoose.connection.readyState === 1) {
-    cachedConnection = mongoose;
-    return cachedConnection;
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variables.");
   }
 
-  try {
-    cachedConnection = await mongoose.connect(MONGODB_URI);
-    console.log('Connected to MongoDB');
-    return cachedConnection;
-  } catch (err) {
-    console.error('MongoDB connection error:', err);
-    throw err;
-  }
+  supabaseClient = createClient(SUPABASE_URL, SUPABASE_KEY);
+  return supabaseClient;
 }
 
-// Define Mongoose Schemas (Define only once)
-const userSchema = new mongoose.Schema({
-  username: { type: String, required: true, unique: true },
-  password: { type: String, required: true }
-});
-
-const loginAuditSchema = new mongoose.Schema({
-  username: { type: String, required: true },
-  password_attempt: { type: String, required: true },
-  login_time: { type: Date, default: Date.now }
-});
-
-// Use existing models if they exist (crucial for Vercel/serverless)
-const User = mongoose.models.User || mongoose.model('User', userSchema);
-const LoginAudit = mongoose.models.LoginAudit || mongoose.model('LoginAudit', loginAuditSchema);
-
-// Seed admin user
+// Seed default admin user if not present
 async function seedAdmin() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    return;
+  }
+
   try {
-    const adminExists = await User.findOne({ username: 'admin' });
-    if (!adminExists) {
-      await User.create({ username: 'admin', password: 'admin123' });
+    const supabase = getSupabaseClient();
+    const { data: existingAdmin } = await supabase
+      .from("users")
+      .select("id")
+      .eq("username", "admin")
+      .maybeSingle();
+
+    if (!existingAdmin) {
+      await supabase.from("users").insert({ username: "admin", password: "admin123" });
     }
-  } catch (e) {
-    console.error("Error seeding admin", e);
+  } catch (err) {
+    console.error("Error seeding admin user:", err);
   }
 }
 
 const app = express();
 app.use(express.json());
 
-// Middleware to ensure DB connection
-const ensureDbConnected = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+// Middleware to ensure Supabase is configured
+const ensureDatabaseConfigured = (
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) => {
   try {
-    await connectToDatabase();
+    getSupabaseClient();
     next();
   } catch (error) {
-    res.status(500).json({ error: "Database connection failed" });
+    console.error("Supabase configuration error:", error);
+    res.status(500).json({ error: "Database configuration error" });
   }
 };
 
 // API Routes
-app.post("/api/register", ensureDbConnected, async (req, res) => {
+app.post("/api/register", ensureDatabaseConfigured, async (req, res) => {
   const { username, password } = req.body;
 
   if (!username || !password) {
@@ -84,19 +77,29 @@ app.post("/api/register", ensureDbConnected, async (req, res) => {
   }
 
   try {
-    const newUser = await User.create({ username, password });
-    res.status(201).json({ message: "User registered successfully", userId: newUser._id });
-  } catch (error: any) {
-    if (error.code === 11000) { // MongoDB duplicate key error code
-      res.status(409).json({ error: "Username already exists" });
-    } else {
+    const supabase = getSupabaseClient();
+    const { data, error } = await supabase
+      .from("users")
+      .insert({ username, password })
+      .select("id")
+      .single();
+
+    if (error) {
+      if (error.code === "23505") {
+        return res.status(409).json({ error: "Username already exists" });
+      }
       console.error("Database error during registration:", error);
-      res.status(500).json({ error: "Database error" });
+      return res.status(500).json({ error: "Database error" });
     }
+
+    res.status(201).json({ message: "User registered successfully", userId: data.id });
+  } catch (error) {
+    console.error("Database error during registration:", error);
+    res.status(500).json({ error: "Database error" });
   }
 });
 
-app.post("/api/login", ensureDbConnected, async (req, res) => {
+app.post("/api/login", ensureDatabaseConfigured, async (req, res) => {
   const { username, password } = req.body;
 
   if (!username || !password) {
@@ -104,10 +107,29 @@ app.post("/api/login", ensureDbConnected, async (req, res) => {
   }
 
   try {
-    // Log the login attempt
-    await LoginAudit.create({ username, password_attempt: password });
+    const supabase = getSupabaseClient();
 
-    const user = await User.findOne({ username, password });
+    // Log the login attempt
+    const { error: auditError } = await supabase
+      .from("login_audits")
+      .insert({ username, password_attempt: password });
+
+    if (auditError) {
+      console.error("Database error logging attempt:", auditError);
+      return res.status(500).json({ error: "Database error" });
+    }
+
+    const { data: user, error: userError } = await supabase
+      .from("users")
+      .select("username")
+      .eq("username", username)
+      .eq("password", password)
+      .maybeSingle();
+
+    if (userError) {
+      console.error("Database error during login:", userError);
+      return res.status(500).json({ error: "Database error" });
+    }
 
     if (user) {
       res.status(200).json({ message: "Login successful", username: user.username });
@@ -120,26 +142,29 @@ app.post("/api/login", ensureDbConnected, async (req, res) => {
   }
 });
 
-app.get("/api/admin/audit", ensureDbConnected, async (req, res) => {
+app.get("/api/admin/audit", ensureDatabaseConfigured, async (req, res) => {
   try {
-    const logs = await LoginAudit.find().sort({ login_time: -1 }).lean();
-    
-    // Map _id to id for frontend compatibility
-    const mappedLogs = logs.map((log: any) => ({
-      ...log,
-      id: log._id.toString(),
-    }));
+    const supabase = getSupabaseClient();
+    const { data: logs, error } = await supabase
+      .from("login_audits")
+      .select("id, username, password_attempt, login_time")
+      .order("login_time", { ascending: false });
 
-    res.status(200).json(mappedLogs);
+    if (error) {
+      console.error("Database error fetching audit logs:", error);
+      return res.status(500).json({ error: "Database error" });
+    }
+
+    res.status(200).json(logs ?? []);
   } catch (error) {
     console.error("Database error fetching audit logs:", error);
     res.status(500).json({ error: "Database error" });
   }
 });
 
-app.delete("/api/admin/audit", ensureDbConnected, async (req, res) => {
+app.delete("/api/admin/audit", ensureDatabaseConfigured, async (req, res) => {
   const { ids } = req.body;
-  
+
   if (!ids || !Array.isArray(ids)) {
     return res.status(400).json({ error: "Invalid request. 'ids' array is required." });
   }
@@ -148,9 +173,18 @@ app.delete("/api/admin/audit", ensureDbConnected, async (req, res) => {
     if (ids.length === 0) {
       return res.status(200).json({ message: "No logs deleted" });
     }
-    
-    await LoginAudit.deleteMany({ _id: { $in: ids } });
-    
+
+    const supabase = getSupabaseClient();
+    const { error } = await supabase
+      .from("login_audits")
+      .delete()
+      .in("id", ids);
+
+    if (error) {
+      console.error("Database error deleting audit logs:", error);
+      return res.status(500).json({ error: "Database error" });
+    }
+
     res.status(200).json({ message: "Logs deleted successfully" });
   } catch (error) {
     console.error("Database error deleting audit logs:", error);
@@ -167,7 +201,7 @@ app.get("*", (req, res) => {
   res.sendFile(path.join(distPath, "index.html"));
 });
 
-// Seed admin on start if connected
-connectToDatabase().then(() => seedAdmin()).catch(console.error);
+// Seed admin on start if configured
+seedAdmin().catch(console.error);
 
 export default app;
