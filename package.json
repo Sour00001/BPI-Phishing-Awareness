@@ -1,8 +1,14 @@
 {
-  "name": "bpi-phishing-awareness",
-  "private": true,
+  "name": "@sour00001/bpi-phishing-awareness",
   "version": "1.0.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sour00001/BPI-Phishing-Awareness.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "scripts": {
     "start": "npm run build && tsx local-server.ts",
     "dev": "vite",
