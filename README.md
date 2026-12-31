@@ -25,7 +25,7 @@ The project uses a modern web application stack with a React/Vite frontend and a
 The repository is publicly available on GitHub:
 
 **Repository:**
-https://github.com/Sour00001/BPI
+https://github.com/Sour00001/BPI-Phishing-Awareness
 
 ---
 
