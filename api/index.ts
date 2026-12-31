@@ -192,14 +192,16 @@ app.delete("/api/admin/audit", ensureDatabaseConfigured, async (req, res) => {
   }
 });
 
-// Serve static files from the frontend build directory
-const distPath = path.join(__dirname, "..", "dist");
-app.use(express.static(distPath));
+// Serve static files locally (on Vercel, dist/ is served directly by the CDN)
+if (!process.env.VERCEL) {
+  const distPath = path.join(__dirname, "..", "dist");
+  app.use(express.static(distPath));
 
-// Catch-all route to serve the frontend index.html for SPA routing
-app.get("*", (req, res) => {
-  res.sendFile(path.join(distPath, "index.html"));
-});
+  // Catch-all route to serve the frontend index.html for SPA routing
+  app.get("*", (req, res) => {
+    res.sendFile(path.join(distPath, "index.html"));
+  });
+}
 
 // Seed admin on start if configured
 seedAdmin().catch(console.error);
